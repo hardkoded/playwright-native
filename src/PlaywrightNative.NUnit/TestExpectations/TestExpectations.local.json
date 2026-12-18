@@ -1,5 +1,26 @@
 [
   {
+    "testIdPattern": "[connect-over-cdp.spec.ts] should connect when an existing page has no renderer",
+    "platforms": ["darwin", "linux", "win32"],
+    "parameters": ["chromium"],
+    "expectations": ["FAIL"],
+    "comment": "#25: The reconnected context reports the crashed target as an extra about:blank page."
+  },
+  {
+    "testIdPattern": "[connect-over-cdp.spec.ts] should connect when the opener of an existing page has no renderer",
+    "platforms": ["darwin", "linux", "win32"],
+    "parameters": ["chromium"],
+    "expectations": ["FAIL"],
+    "comment": "#25: The reconnected context still reports the crashed opener."
+  },
+  {
+    "testIdPattern": "[connect-over-cdp.spec.ts] should connect when an existing page has been discarded",
+    "platforms": ["darwin", "linux", "win32"],
+    "parameters": ["chromium"],
+    "expectations": ["TIMEOUT"],
+    "comment": "#25: The discard row resolves but its Urgent Discard text locator times out before reconnection."
+  },
+  {
     "testIdPattern": "[headful.spec.ts] *",
     "platforms": ["darwin", "linux", "win32"],
     "parameters": [],

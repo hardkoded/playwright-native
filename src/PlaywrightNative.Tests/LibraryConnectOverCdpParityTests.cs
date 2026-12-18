@@ -159,6 +159,103 @@ namespace PlaywrightNative.Tests
             }).ConfigureAwait(false);
         }
 
+        [PlaywrightTest("connect-over-cdp.spec.ts", "should connect when an existing page has no renderer")]
+        [Test]
+        [Timeout(TestConstants.DefaultTestTimeout)]
+        public async Task ShouldConnectWhenAnExistingPageHasNoRenderer()
+        {
+            await WithHostAsync(async (_, endpoint) =>
+            {
+                string url = Prefix + "/title.html";
+                await using (IBrowser first = await Playwright.Chromium.ConnectOverCDPAsync(endpoint).ConfigureAwait(false))
+                {
+                    IBrowserContext context = FirstContext(first);
+                    await CloseLeftoverPagesAsync(context).ConfigureAwait(false);
+                    IPage healthy = await context.NewPageAsync().ConfigureAwait(false);
+                    await healthy.GoToAsync(url).ConfigureAwait(false);
+                    IPage victim = await context.NewPageAsync().ConfigureAwait(false);
+                    await victim.GoToAsync(TestConstants.EmptyPage).ConfigureAwait(false);
+                    await CrashRendererAsync(victim).ConfigureAwait(false);
+                }
+
+                await using IBrowser second = await Playwright.Chromium.ConnectOverCDPAsync(endpoint).ConfigureAwait(false);
+                var pages = FirstContext(second).Pages;
+                Assert.That(pages.Select(page => page.Url), Is.EqualTo(new[] { url }));
+                Assert.That(await pages[0].TitleAsync().ConfigureAwait(false), Is.EqualTo("Woof-Woof"));
+            }).ConfigureAwait(false);
+        }
+
+        [PlaywrightTest("connect-over-cdp.spec.ts", "should connect when the opener of an existing page has no renderer")]
+        [Test]
+        [Timeout(TestConstants.DefaultTestTimeout)]
+        public async Task ShouldConnectWhenTheOpenerOfAnExistingPageHasNoRenderer()
+        {
+            await WithHostAsync(async (_, endpoint) =>
+            {
+                string url = TestConstants.CrossProcessHttpPrefix + "/title.html";
+                await using (IBrowser first = await Playwright.Chromium.ConnectOverCDPAsync(endpoint).ConfigureAwait(false))
+                {
+                    IBrowserContext context = FirstContext(first);
+                    await CloseLeftoverPagesAsync(context).ConfigureAwait(false);
+                    IPage opener = await context.NewPageAsync().ConfigureAwait(false);
+                    await opener.GoToAsync(TestConstants.EmptyPage).ConfigureAwait(false);
+                    IPage popup = await opener.RunAndWaitForPopupAsync(
+                        () => opener.EvaluateAsync("url => { window.open(url); }", url)).ConfigureAwait(false);
+                    await popup.WaitForLoadStateAsync().ConfigureAwait(false);
+                    await CrashRendererAsync(opener).ConfigureAwait(false);
+                }
+
+                await using IBrowser second = await Playwright.Chromium.ConnectOverCDPAsync(endpoint).ConfigureAwait(false);
+                var pages = FirstContext(second).Pages;
+                Assert.That(pages.Select(page => page.Url), Is.EqualTo(new[] { url }));
+                Assert.That(await pages[0].TitleAsync().ConfigureAwait(false), Is.EqualTo("Woof-Woof"));
+                Assert.That(await pages[0].OpenerAsync().ConfigureAwait(false), Is.Null);
+            }, "--site-per-process").ConfigureAwait(false);
+        }
+
+        [PlaywrightTest("connect-over-cdp.spec.ts", "should connect when an existing page has been discarded")]
+        [Test]
+        [Timeout(TestConstants.DefaultTestTimeout)]
+        public async Task ShouldConnectWhenAnExistingPageHasBeenDiscarded()
+        {
+            int port = FreeCdpPort();
+            DirectoryInfo profile = Directory.CreateTempSubdirectory();
+            try
+            {
+                await File.WriteAllTextAsync(Path.Combine(profile.FullName, "Local State"), "{\"internal_only_uis_enabled\":true}").ConfigureAwait(false);
+                await using IBrowserContext context = await Playwright.Chromium.LaunchPersistentContextAsync(profile.FullName, new()
+                {
+                    ExecutablePath = BrowserExecutableFixture.ChromiumExecutablePath,
+                    Headless = false,
+                    ViewportSize = ViewportSize.NoViewport,
+                    Args = new[] { "--remote-debugging-port=" + port, "--enable-features=AllowDevtoolsConnectedDiscard" },
+                }).ConfigureAwait(false);
+
+                string url = Prefix + "/title.html";
+                IPage victim = await context.NewPageAsync().ConfigureAwait(false);
+                await victim.GoToAsync(url).ConfigureAwait(false);
+                IPage discards = await context.NewPageAsync().ConfigureAwait(false);
+                await discards.GoToAsync("chrome://discards/").ConfigureAwait(false);
+                ILocator row = discards.GetByRole(AriaRole.Row, new() { Name = url });
+                await row.GetByText("Urgent Discard").ClickAsync().ConfigureAwait(false);
+                await Expect(row).ToContainTextAsync("discarded").ConfigureAwait(false);
+
+                // Chromium shuts the renderer down asynchronously after updating the row.
+                await Task.Delay(3000).ConfigureAwait(false);
+                string endpoint = "http://127.0.0.1:" + port + "/";
+                TestContext.Out.WriteLine(string.Join(Environment.NewLine, await discards.GetByRole(AriaRole.Row).AllInnerTextsAsync().ConfigureAwait(false)));
+                using var client = new HttpClient();
+                TestContext.Out.WriteLine(await client.GetStringAsync(endpoint + "json/list").ConfigureAwait(false));
+
+                await using IBrowser browser = await Playwright.Chromium.ConnectOverCDPAsync(endpoint).ConfigureAwait(false);
+                Assert.That(FirstContext(browser).Pages.Select(page => page.Url), Is.EquivalentTo(new[] { "about:blank", discards.Url }));
+            }
+            finally
+            {
+                profile.Delete(true);
+            }
+        }
+
         [PlaywrightTest("connect-over-cdp.spec.ts", "should cleanup artifacts dir after connectOverCDP disconnects due to ws close")]
         [Test]
         [Timeout(TestConstants.DefaultTestTimeout)]
@@ -834,12 +931,19 @@ namespace PlaywrightNative.Tests
             Assert.Ignore("Official skip: Passing a transport to connectOverCDP is only available in-process");
         }
 
-        private static async Task WithHostAsync(Func<IBrowser, string, Task> body)
+        private static async Task CrashRendererAsync(IPage page)
+        {
+            Task<IPage> crashed = page.WaitForCrashAsync();
+            _ = page.GoToAsync("chrome://crash");
+            await crashed.ConfigureAwait(false);
+        }
+
+        private static async Task WithHostAsync(Func<IBrowser, string, Task> body, params string[] extraArgs)
         {
             int port = FreeCdpPort();
             IBrowser host = await BrowserLauncher.LaunchAsync(new BrowserTypeLaunchOptions
             {
-                Args = new[] { "--remote-debugging-port=" + port },
+                Args = new[] { "--remote-debugging-port=" + port }.Concat(extraArgs).ToArray(),
             }).ConfigureAwait(false);
             try
             {
